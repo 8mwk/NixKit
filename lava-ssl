@@ -1,0 +1,43 @@
+#!/bin/bash
+# Root helper for the panel. Usage: lava-ssl add ID DOMAIN IP PORT | remove ID
+set -euo pipefail
+die() { echo "ERR: $1" >&2; exit 1; }
+[[ "${2:-}" =~ ^[a-f0-9]{8}$ ]] || die "Bad server id"
+conf="/etc/nginx/sites-available/lava-$2.conf"
+link="/etc/nginx/sites-enabled/lava-$2.conf"
+exec 9>/run/lava-ssl.lock
+flock -w 30 9 || die "Another setup is running, try again"
+
+if [[ "$1" == remove ]]; then
+    rm -f "$link" "$conf"
+    nginx -t && systemctl reload nginx
+    exit 0
+fi
+[[ "$1" == add && $# == 5 ]] || die "Bad arguments"
+d="$3"; ip="$4"; port="$5"
+[[ "$d" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "Bad domain"
+[[ "$ip" =~ ^[0-9.]+$ && "$port" =~ ^[0-9]+$ ]] || die "Bad address"
+[[ ! -e "$conf" ]] || die "Remove the current domain first"
+all="$(nginx -T 2>/dev/null)"
+grep -E '^\s*server_name\s' <<<"$all" | tr -s ' \t;' '\n' | grep -qxF "$d" && die "Domain already in use"
+resolved="$(getent ahostsv4 "$d" | awk '{print $1}' | sort -u)" || die "Domain does not resolve yet"
+[[ " $(hostname -I) " == *" $(head -n1 <<<"$resolved") "* ]] || die "Domain does not point to this server"
+
+cat > "$conf" <<CONF
+server {
+    listen 80;
+    server_name $d;
+    location / {
+        proxy_pass http://$ip:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_read_timeout 3600s;
+    }
+}
+CONF
+fail() { rm -f "$link" "$conf"; systemctl reload nginx || true; die "$1"; }
+ln -s "$conf" "$link"
+nginx -t && systemctl reload nginx || fail "Nginx rejected the config"
+certbot --nginx -d "$d" -n --agree-tos --register-unsafely-without-email --redirect || fail "Certificate request failed"
